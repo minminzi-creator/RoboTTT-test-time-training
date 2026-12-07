@@ -36,6 +36,9 @@ The generic evaluations/run_gr00t_native_trials.py CLI still defaults to ten tri
 
 Existing checkpoint restoration enforces exact training-source and model-path identity. Changing paths or code requires explicit compatibility work; do not bypass the checks. Replay-only base-initialization and wall-collision diagnostics are not part of the production policy evaluation.
 
+
+Published main includes a formatting-only follow-up. To reproduce the existing 14K checkpoint with byte-identical training sources, check out commit d8ba8555d5233f08d69d9ee8a80f2719ff9c6c09. Formatting preserves the Python AST but changes file hashes; current main is not byte-identical to that checkpoint.
+
 ## Historical implementation reference
 
 # RoboTTT 3.0 — Implementation and Code Guide
