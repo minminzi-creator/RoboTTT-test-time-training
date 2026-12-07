@@ -202,8 +202,13 @@ def observation_hash(observation: dict) -> str:
 
 
 def policy_seed(scene_seed: int, trial_id: int) -> int:
-    if not 0 <= scene_seed < 1000000 or trial_id not in (0, 1, 2):
-        raise ValueError("Expected scene seed in [0,1000000) and trial 0, 1 or 2")
+    if (
+        type(scene_seed) is not int
+        or type(trial_id) is not int
+        or not 0 <= scene_seed < 1000000
+        or not 0 <= trial_id < 10
+    ):
+        raise ValueError("Expected scene seed in [0,1000000) and trial in [0,10)")
     return scene_seed + 1000000 * trial_id
 
 
@@ -211,6 +216,14 @@ def reference_for_scene(root: Path, scene: int, width: int) -> tuple[Path, int]:
     """Map a scene to either preserved four-worker or current eight-worker evidence."""
     if width not in (4, 8) or scene not in range(7, 15):
         raise ValueError("Expected scenes 7..14 and reference width four or eight")
+    same_scene = Path(root) / f"scene_{scene}"
+    repeated = same_scene / "trials_0_7"
+    if repeated.is_dir():
+        return repeated, 0
+    if same_scene.is_dir():
+        return same_scene, 0
+    if (Path(root) / "trial_0").is_dir():
+        root = Path(root) / "trial_0"
     start = 7 + ((scene - 7) // width) * width
     return Path(root) / f"seeds_{start}_{start + width - 1}", scene - start
 
@@ -423,13 +436,19 @@ def validate_training_identity(metadata, model_cfg, repo: Path) -> None:
         "embodiment_tag",
         "action_dim",
         "valid_action_dim",
-        "num_action_chunks",
         "denoising_steps",
         "training_memory_source",
         "rl_head_config",
     ):
         if current.get(key) != saved.get(key):
             raise ValueError(f"Evaluation/training identity mismatch: {key}")
+    # Execution cadence is an evaluation protocol, not a learned model field.
+    chunks = current.get("num_action_chunks")
+    supervised_horizon = metadata["resolved_config"]["data"]["robottt"][
+        "action_horizon"
+    ]
+    if type(chunks) is not int or chunks not in (8, 16) or chunks > supervised_horizon:
+        raise ValueError("Execution horizon must be 8 or 16 and within supervision")
     # Training provenance is distinct from inference's predicted-action writer.
     memory_source = current.get("training_memory_source")
     if current["rl_head_config"]["use_ttt"] and memory_source not in {
@@ -474,8 +493,12 @@ class NativeActionAdapter:
     ):
         from rlinf.models.embodiment.gr00t.gr00t_n1d7.rollout import NativeTTTRollout
 
-        if memory_mode not in {"carry", "reset"} or chunks != 8:
-            raise ValueError("Expected carry/reset memory and eight executed actions")
+        if (
+            memory_mode not in {"carry", "reset"}
+            or type(chunks) is not int
+            or chunks not in (8, 16)
+        ):
+            raise ValueError("Expected carry/reset memory and 8 or 16 executed actions")
         self.model, self.processor, self.embodiment = model, processor, embodiment
         self.chunks, self.threshold = chunks, threshold
         self.rollout = (
@@ -493,18 +516,21 @@ class NativeActionAdapter:
     def predict_action_batch(
         self, env_obs, mode="eval", *, env_ids=None, policy_noise=None
     ):
-        """Predict H40 with the configured memory scope, then execute eight actions."""
+        """Predict native H40 and execute the configured action prefix."""
         if mode != "eval":
             raise ValueError("NativeActionAdapter is evaluation-only")
         observations = convert_observation(env_obs)
         inputs = self.processor.process_observation(observations, self.embodiment)
         position = None
+        diagnostics = None
         if self.rollout is not None:
             if env_ids is None:
                 raise ValueError(
                     "TTT inference requires explicit stable environment IDs"
                 )
+            previous = self.rollout._memory
             result = self.rollout.predict(inputs, env_ids, policy_noise=policy_noise)
+            diagnostics = memory_diagnostics(result["memory"], previous)
             predicted = result["actions"]
             position = result["memory"].position.cpu().tolist()
         elif getattr(self.model, "_native_ttt_installed", False):
@@ -534,6 +560,7 @@ class NativeActionAdapter:
             "prev_values": None,
             "forward_inputs": {},
             "memory_position": position,
+            "memory_diagnostics": diagnostics,
         }
 
 
@@ -601,6 +628,11 @@ class NativeEvalPolicy(NativeActionAdapter):
                 model_cfg.rl_head_config.ttt.num_register_tokens
             ),
             "memory_mode": memory_mode,
+            "execution_horizon": self.chunks,
+            "training_stride": metadata["resolved_config"]["data"]["robottt"]["stride"],
+            "training_max_anchors": metadata["resolved_config"]["data"]["robottt"][
+                "max_anchors"
+            ],
             "training_memory_source": model_cfg.get("training_memory_source"),
             "padding_aware_ttt": model_cfg.get("padding_aware_ttt", False),
             "mask_padded_action_dims": model_cfg.get("mask_padded_action_dims", False),
@@ -617,3 +649,62 @@ class NativeEvalPolicy(NativeActionAdapter):
             "extra_amp": False,
             "denoising_steps": int(model_cfg.denoising_steps),
         }
+
+
+def validate_trial_config(cfg):
+    """Require a full batch of eight trials or the final two trials of one scene."""
+    validate_eval_paths(cfg)
+    if (
+        not cfg.runner.only_eval
+        or cfg.env.eval.auto_reset
+        or cfg.env.eval.rollout_epoch != 1
+    ):
+        raise ValueError("Native trials require eval-only, one epoch and no auto-reset")
+    count = cfg.env.eval.total_num_envs
+    if count not in (2, 8) or cfg.rollout.pipeline_stage_num != 1:
+        raise ValueError("Expected eight parallel trials or the final two trials")
+    scene = cfg.env.eval.seed
+    expected_trials = list(range(8)) if count == 8 else [8, 9]
+    if (
+        scene not in (7, 9, 11, 13)
+        or cfg.env.eval.seed_strategy != "same"
+        or list(cfg.rollout.scene_seeds) != [scene] * count
+        or list(cfg.rollout.trial_ids) != expected_trials
+    ):
+        raise ValueError("Expected scene 7/9/11/13 with trials 0..7 or 8..9")
+    for trial in cfg.rollout.trial_ids:
+        policy_seed(scene, trial)
+
+
+def memory_diagnostics(memory, previous=None):
+    """Measure fast-state scale and inter-write change without retaining tensors."""
+    count, square, update_square, maximum = 0, None, None, None
+    if previous is not None and len(previous.layers) != len(memory.layers):
+        raise ValueError("Memory layer counts differ")
+    for i, layer in enumerate(memory.layers):
+        for j, value in enumerate(layer):
+            if value.dtype != torch.float32 or not torch.isfinite(value).all():
+                raise ValueError("Expected finite FP32 fast memory")
+            x = value.detach().double()
+            ss, mx = x.square().sum(), x.abs().max()
+            square = ss if square is None else square + ss
+            maximum = mx if maximum is None else torch.maximum(maximum, mx)
+            if previous is not None:
+                old = previous.layers[i][j]
+                if old.shape != value.shape:
+                    raise ValueError("Memory shape changed")
+                delta = (x - old.detach().double()).square().sum()
+                update_square = (
+                    delta if update_square is None else update_square + delta
+                )
+            count += x.numel()
+    if count == 0:
+        raise ValueError("Expected nonempty fast memory")
+    return {
+        "position": memory.position.cpu().tolist()[0],
+        "rms": float((square / count).sqrt()),
+        "max_abs": float(maximum),
+        "update_rms": float((update_square / count).sqrt())
+        if previous is not None
+        else None,
+    }

@@ -14,7 +14,8 @@ hydra:
 cluster:
   num_nodes: 1
   component_placement:
-    env,rollout: 0-7
+    env: 0-7
+    rollout: 0-7
 
 runner:
   task_type: embodied_eval
@@ -50,7 +51,7 @@ env:
     group_size: 1
     is_eval: true
     seed: 7
-    seed_strategy: global_unique
+    seed_strategy: same
     video_cfg:
       save_video: true
       info_on_video: true
@@ -70,8 +71,8 @@ rollout:
   generation_backend: huggingface
   native_gr00t_eval: true
   memory_mode: carry
-  scene_seeds: [7, 8, 9, 10, 11, 12, 13, 14]
-  trial_id: 0
+  scene_seeds: [7, 7, 7, 7, 7, 7, 7, 7]
+  trial_ids: [0, 1, 2, 3, 4, 5, 6, 7]
   reference_dir: null
   reference_batch_size: 8
   preflight: false
@@ -91,7 +92,7 @@ rollout:
     embodiment_tag: new_embodiment
     action_dim: 12
     valid_action_dim: 12
-    num_action_chunks: 8
+    num_action_chunks: 16
     denoising_steps: 4
     binary_action_threshold: 0.0
     gradient_checkpointing: false
@@ -118,3 +119,4 @@ rollout:
         rope_theta: 10000.0
         position_mode: flattened
         compile_inner: true
+        compile_full: true

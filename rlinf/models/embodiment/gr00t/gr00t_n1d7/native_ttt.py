@@ -176,6 +176,7 @@ def _configure_native_ttt(model, cfg):
     config = (
         OmegaConf.to_container(cfg, resolve=True) if OmegaConf.is_config(cfg) else cfg
     )
+    model._batch_sequence_forward = bool(config.get("batch_sequence_forward", False))
     enabled = bool(config["rl_head_config"]["use_ttt"])
     options = dict(config["rl_head_config"]["ttt"])
     registers = int(options.pop("num_register_tokens"))
@@ -267,9 +268,13 @@ def _validate_memory(memory, batch_size, layers=None):
 
 
 def _finite_memory(memory):
-    if memory is not None and any(
-        not torch.isfinite(value).all() for state in memory.layers for value in state
-    ):
+    if memory is None or not memory.layers:
+        return
+    # Reduce on the device before reading one scalar, including every layer.
+    finite = torch.stack(
+        [torch.isfinite(value).all() for state in memory.layers for value in state]
+    ).all()
+    if not finite:
         raise FloatingPointError("Non-finite recurrent fast state")
 
 
@@ -493,6 +498,42 @@ def native_ttt_sequence_forward(model, data, memory=None) -> dict:
 
     losses, updates = [], []
     reset = data.get("reset_mask")
+    if memory_source == "supervised_noisy" and getattr(
+        model, "_batch_sequence_forward", False
+    ):
+        # TTT scans time within each layer; spatial operations use the B*T batch.
+        with phase("supervised_forward"):
+            prediction, candidate, update = _velocity(
+                head,
+                trajectory,
+                buckets,
+                action_inputs.embodiment_id,
+                features,
+                state,
+                memory,
+                valid,
+                reset,
+                active_tokens=active_tokens,
+            )
+        errors = (
+            F.mse_loss(prediction, target, reduction="none") * action_inputs.action_mask
+        )
+        for index in range(t):
+            losses.append(
+                sequence_loss(
+                    anchor(errors, index),
+                    anchor(action_inputs.action_mask, index),
+                    valid[:, index : index + 1],
+                    data["supervision"][:, index : index + 1],
+                    data["denominator"],
+                )
+            )
+        _finite_memory(candidate)
+        return {
+            "loss": torch.stack(losses).sum(),
+            "memory": candidate,
+            "ttt_update_rms": update,
+        }
     for index in range(t):
         current_features = {
             key: anchor(value, index) for key, value in features.items()

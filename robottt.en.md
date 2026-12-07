@@ -1,3 +1,43 @@
+# RoboTTT: current noclip experiment
+
+This section describes the validated Sequence32 noclip run as of 2026-12-07. The earlier implementation notes below are retained as historical reference; their older sampling, optimizer and resume examples are not the current recipe.
+
+## Current code and configuration
+
+- Training recipe: [noclip YAML](examples/sft/config/robocasa365BowlandCup_ttt_sequence_action_noclip.yaml). The [clipped counterpart](examples/sft/config/robocasa365BowlandCup_ttt_sequence.yaml) uses the same current Sequence32 training setup without the action-only override.
+- [SequenceWindowDataset](rlinf/data/datasets/gr00t_n1d7/sequence_window_dataset.py) indexes complete windows with 32 anchors, stride 16 and H16 action supervision: a 512-frame span. [WindowSampler](rlinf/data/datasets/gr00t_n1d7/window_sampling.py) shuffles the global legal-start pool and distributes it across ranks. Parquet tables are cached per episode and only anchor images are decoded. StatefulDataLoader restores the consumed stream with prefetch.
+- [ActionClippingProcessor](rlinf/data/datasets/gr00t_n1d7/action_processing.py) implements `data.robottt.action_clip_outliers: false`. It preserves normalization statistics and disables action clipping in both directions. State normalization, binary action conversion and simulator controller limits retain their existing behavior. A missing field preserves legacy processor behavior.
+- [The sequence worker](rlinf/workers/sft/fsdp_gr00t_sequence_sft_worker.py) saves the processor bundle, data progress, optimizer/scheduler state and source identity. [Native evaluation](evaluations/gr00t_native_policy.py) restores the bundle and rejects source or model-configuration mismatches.
+- TTT keeps the 3.0 algorithm: H16 memory, 33 active tokens, position stride 57, TBPTT 4, no additional input Pre-Norm. Training uses supervised-noisy actions; evaluation writes predicted final actions.
+
+## Recorded training and evaluation
+
+The run used two nodes with 16 A800 GPUs, microbatch 2 and global batch 32. The base model computes in BF16 while TTT parameters and gradient reduction use FP32. Learning rate was 5e-5 with ref_warmup_cosine, 100 warmup steps, a 20,000-step schedule and minimum rate 0.2. Checkpoints were saved every 2,000 steps. Training was stopped after step 14,017; the latest complete checkpoint is step 14,000.
+
+The 14K checkpoint completed 32 BowlAndCup episodes: scene seeds 7, 9, 11 and 13, eight policy trials each. Policy seeds were scene_seed + 1,000,000 * trial_id. Evaluation used normal TTT carry, H16 execution, four denoising steps and at most 2,400 environment steps.
+
+| Scene seed | Success |
+| --- | --- |
+| 7 | 5/8 |
+| 9 | 0/8 |
+| 11 | 8/8 |
+| 13 | 7/8 |
+| Total | 20/32 (62.5%) |
+
+These are repeated trials on four scenes. This experiment does not isolate a causal benefit of noclip or TTT against a matched control.
+
+## Reproduction boundaries
+
+The configuration paths describe the original server environment. Set your model, backbone, Isaac-GR00T dependency, dataset and output paths explicitly before a new run. The dependency revision is 23ace64f17aa5015259b8609d371eb61a357c776. Model weights, datasets, checkpoints, videos and training logs are not included in this update.
+
+Use the noclip YAML with examples/sft/train_vla_sft.py for new training. For resumption, set runner.resume_dir to the complete global_step_N directory and choose a fresh output directory. Preserve actor/processor_bundle.json, sequence_metadata.json, data/RNG/progress sidecars, DCP shards and the completion marker.
+
+The generic evaluations/run_gr00t_native_trials.py CLI still defaults to ten trials per scene (eight plus two). The recorded 32-episode run built that plan, retained only batches with trial_ids 0..7, and set trials_per_scene=8 and formal_episodes=32 before execution. No five-trial feature was added.
+
+Existing checkpoint restoration enforces exact training-source and model-path identity. Changing paths or code requires explicit compatibility work; do not bypass the checks. Replay-only base-initialization and wall-collision diagnostics are not part of the production policy evaluation.
+
+## Historical implementation reference
+
 # RoboTTT 3.0 — Implementation and Code Guide
 
 Use this English guide to trace data sampling, Flow Matching supervision, TTT fast-weight updates, and simulation evaluation to their implementations. The [Chinese version](robottt.zh-CN.md) is available separately; both editions use the same equations, configuration names, and source references.

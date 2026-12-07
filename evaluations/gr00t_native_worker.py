@@ -18,7 +18,7 @@ from evaluations.gr00t_native_policy import (
     record_initial_observation,
     reference_for_scene,
     terminal_chunk,
-    validate_eval_paths,
+    validate_trial_config,
 )
 from rlinf.utils.utils import seed_everything
 from rlinf.workers.env.env_worker import EnvWorker
@@ -31,39 +31,20 @@ def write_json(path, value):
 
 
 def validate_trial(cfg):
-    validate_eval_paths(cfg)
-    if (
-        not cfg.runner.only_eval
-        or cfg.env.eval.auto_reset
-        or cfg.env.eval.rollout_epoch != 1
-    ):
-        raise ValueError("Native trials require eval-only, one epoch and no auto-reset")
-    if cfg.env.eval.total_num_envs != 8 or cfg.rollout.pipeline_stage_num != 1:
-        raise ValueError(
-            "Expected eight environments, one per worker, one pipeline stage"
-        )
-    if (
-        cfg.env.eval.seed_strategy != "global_unique"
-        or cfg.env.eval.seed != 7
-        or list(cfg.rollout.scene_seeds) != list(range(7, 15))
-    ):
-        raise ValueError("Expected all eight scenes 7..14 with global_unique seeds")
-    policy_seed(int(cfg.env.eval.seed), int(cfg.rollout.trial_id))
+    validate_trial_config(cfg)
 
 
 class NativeEvalRolloutWorker(MultiStepRolloutWorker):
     def init_worker(self):
         validate_trial(self.cfg)
         if (
-            self._world_size != 8
+            self._world_size != self.cfg.env.eval.total_num_envs
             or self.per_node_eval_batch_size != 1
             or self.enable_offload
         ):
-            raise ValueError(
-                "Expected eight resident rollout workers, one environment each"
-            )
+            raise ValueError("Expected one resident rollout worker per environment")
         self.scene_seed = int(self.cfg.rollout.scene_seeds[self._rank])
-        self.trial = int(self.cfg.rollout.trial_id)
+        self.trial = int(self.cfg.rollout.trial_ids[self._rank])
         self.trial_seed = policy_seed(self.scene_seed, self.trial)
         self.output = Path(self.cfg.runner.logger.log_path)
         self.first_prediction = True
@@ -127,6 +108,16 @@ class NativeEvalRolloutWorker(MultiStepRolloutWorker):
         actions, info = self.hf_model.predict_action_batch(
             env_obs, mode, env_ids=[self.scene_seed]
         )
+        if info.get("memory_diagnostics") is not None:
+            trace = {
+                "scene_seed": self.scene_seed,
+                "trial_id": self.trial,
+                **info["memory_diagnostics"],
+            }
+            with (self.output / f"memory_trace_rank{self._rank}.jsonl").open(
+                "a"
+            ) as stream:
+                stream.write(json.dumps(trace, allow_nan=False) + "\n")
         if record is not None:
             record.update(
                 first_action_sha256=hashlib.sha256(
@@ -198,8 +189,10 @@ class NativeEvalEnvWorker(EnvWorker):
             scene = int(self.cfg.rollout.scene_seeds[self._rank])
             record = {
                 "scene_seed": scene,
-                "trial_id": int(self.cfg.rollout.trial_id),
-                "policy_seed": policy_seed(scene, int(self.cfg.rollout.trial_id)),
+                "trial_id": int(self.cfg.rollout.trial_ids[self._rank]),
+                "policy_seed": policy_seed(
+                    scene, int(self.cfg.rollout.trial_ids[self._rank])
+                ),
                 "preflight": bool(self.cfg.rollout.preflight),
                 "success": bool(metrics["success_once"].item()),
                 "episode_len": int(metrics["episode_len"].item()),

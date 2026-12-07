@@ -81,6 +81,7 @@ class TTTConfig:
     rope_theta: float = 10000.0
     position_mode: str = "flattened"
     compile_inner: bool = False
+    compile_full: bool = False
 
     def __post_init__(self):
         if self.hidden_size % (2 * self.num_heads):
@@ -185,6 +186,42 @@ def scan_update(
     return torch.stack(outputs, 1), state
 
 
+def scan_update_with_diagnostics(
+    state: FastState,
+    q: Tensor,
+    k: Tensor,
+    target: Tensor,
+    eta: Tensor,
+    gamma: Tensor,
+    beta: Tensor,
+    valid: Tensor,
+) -> tuple[Tensor, FastState, Tensor]:
+    """Keep per-anchor updates and diagnostics while batching spatial operations."""
+    outputs, updates = [], []
+    for i in range(q.shape[1]):
+        previous = state
+        readout, candidate = dual_update(
+            state, q[:, i], k[:, i], target[:, i], eta[:, i], gamma, beta
+        )
+        state = choose_rows(state, candidate, valid[:, i])
+        updates.append(
+            (
+                sum(
+                    (a.detach() - z.detach()).square().sum()
+                    for a, z in zip(state, previous)
+                )
+                / sum(a.numel() for a in state)
+            ).sqrt()
+        )
+        outputs.append(readout)
+    return torch.stack(outputs, 1), state, torch.stack(updates).mean()
+
+
+compiled_scan_with_diagnostics = torch.compile(
+    scan_update_with_diagnostics, fullgraph=True, dynamic=False
+)
+
+
 # Compilation caches kernels, never sequence state. Eager is the reference path.
 compiled_scan_update = torch.compile(scan_update, fullgraph=True, dynamic=False)
 
@@ -265,6 +302,25 @@ class FastWeightTTT(nn.Module):
         *,
         active_tokens: int | None = None,
     ) -> tuple[Tensor, FastState, Tensor]:
+        forward = (
+            compiled_full_ttt_forward
+            if self.config.compile_full and x.is_cuda
+            else FastWeightTTT._forward
+        )
+        return forward(
+            self, x, incoming, position, valid, reset, active_tokens=active_tokens
+        )
+
+    def _forward(
+        self,
+        x: Tensor,
+        incoming: FastState | None,
+        position: Tensor,
+        valid: Tensor,
+        reset: Tensor | None = None,
+        *,
+        active_tokens: int | None = None,
+    ) -> tuple[Tensor, FastState, Tensor]:
         self._require_fp32_parameters()
         if incoming is not None and any(p.dtype != torch.float32 for p in incoming):
             raise TypeError("Incoming fast memory must retain FP32 precision")
@@ -293,7 +349,6 @@ class FastWeightTTT(nn.Module):
             state = self.initial_state(b) if incoming is None else incoming
             if reset is not None:
                 state = choose_rows(state, self.initial_state(b), reset)
-            initial = state
             # Keep the full-layout anchor stride while updating only the prefix.
             positions = token_positions(position, valid, m, cfg.position_mode)[
                 ..., :active
@@ -311,21 +366,20 @@ class FastWeightTTT(nn.Module):
             ).clamp_min(0)
             eta = prefix.reshape(1, 1, 1, active, 1) * key_lr
             scan = (
-                compiled_scan_update if cfg.compile_inner and x.is_cuda else scan_update
+                compiled_scan_with_diagnostics
+                if cfg.compile_inner and x.is_cuda and not torch.compiler.is_compiling()
+                else scan_update_with_diagnostics
             )
-            readout, state = scan(
+            readout, state, update_rms = scan(
                 state, q, k, target, eta, self.gamma, self.beta, valid
             )
             readout = readout.transpose(2, 3).reshape(b, t, active, width)
-            # Diagnostic is detached and checkpoint-safe; never repairs state.
-            update_rms = (
-                sum(
-                    (a.detach() - z.detach()).square().sum()
-                    for a, z in zip(state, initial)
-                )
-                / sum(a.numel() for a in state)
-            ).sqrt()
             output = self.o_proj(self.post_norm(readout)) * self.gate.tanh()
             output = output * valid[..., None, None]
             output = F.pad(output, (0, 0, 0, m - active))
         return output.to(input_dtype), state, update_rms
+
+
+compiled_full_ttt_forward = torch.compile(
+    FastWeightTTT._forward, fullgraph=True, dynamic=False
+)

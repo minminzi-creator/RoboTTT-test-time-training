@@ -58,13 +58,21 @@ def native_sequence_forward(model, forward_type, data: dict, memory=None) -> dic
     return {"loss": loss}
 
 
-def sequence_no_split_modules(gradient_checkpointing: bool) -> list[str]:
+def sequence_no_split_modules(
+    gradient_checkpointing: bool, use_ttt: bool = False
+) -> list[str]:
     """Select FSDP boundaries for the native sequence policy."""
     return [
         "Qwen3VLTextDecoderLayer",
         "Qwen3VLVisionBlock",
         # FSDP must enclose activation checkpointing to retain canonical Adam names.
-        "CheckpointWrapper" if gradient_checkpointing else "BasicTransformerBlock",
+        (
+            "CheckpointWrapper"
+            if gradient_checkpointing
+            else "NativeTTTBlock"
+            if use_ttt
+            else "BasicTransformerBlock"
+        ),
     ]
 
 
@@ -101,7 +109,9 @@ def build_model(cfg, torch_dtype=torch.float32):
     )
 
     class NativeSequencePolicy(Gr00tN1d7):
-        _no_split_modules = sequence_no_split_modules(cfg.gradient_checkpointing)
+        _no_split_modules = sequence_no_split_modules(
+            cfg.gradient_checkpointing, cfg.rl_head_config.use_ttt
+        )
 
         def forward(
             self, forward_type=ForwardType.SFT, data=None, memory=None, **kwargs

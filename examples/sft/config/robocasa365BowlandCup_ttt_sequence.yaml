@@ -1,5 +1,5 @@
-# Standalone BowlAndCup Sequence32/H16 configuration. Set log_path explicitly.
-# This run resumes 10K and compresses the original 50K LR schedule to 30K.
+# BowlAndCup Sequence32/H16 global-window training on 16 GPUs.
+# Fresh pretrained initialization, 20K optimizer steps, checkpoint every 2K.
 defaults:
   - override hydra/job_logging: stdout
   - _self_
@@ -10,9 +10,9 @@ hydra:
   output_subdir: null
 
 cluster:
-  num_nodes: 1
+  num_nodes: 2
   component_placement:
-    actor: 0-7
+    actor: 0-15
   tracer:
     enable: false
   profiling:
@@ -36,27 +36,19 @@ runner:
   logger:
     project_name: robottt
     experiment_name: robottt3
-    log_path: null
+    log_path: /mnt/public/chenzm/results/robottt3_seq32_indexpool_2node_bs32_20k_20261203
     logger_backends:
     - tensorboard
   max_epochs: -1
-  max_steps: 30000
+  max_steps: 20000
   val_check_interval: -1
-  save_interval: -1
-  resume_dir: /mnt/public/chenzm/robottt/workspace/results/robottt3.0/train_seq32_h16_20261105/robottt3/checkpoints/global_step_10000
+  save_interval: 2000
+  resume_dir: null
   per_worker_log: false
   per_worker_log_path: null
-  save_steps:
-  - 15000
-  - 20000
-  - 25000
-  - 30000
-  resume_lr_migration: /mnt/public/chenzm/robottt/workspace/results/robottt3.0/train_seq32_h16_20261105/resume10k_30k_20261113.json
-  resume_lr_schedule:
-    mode: compress_remaining_cosine
-    anchor_step: 10000
-    original_total_steps: 50000
-    total_steps: 30000
+  save_steps: null
+  resume_lr_migration: null
+  resume_lr_schedule: null
 data:
   train_data_paths: /mnt/public/chenzm/robottt/h800_sft/assets/lerobot
   val_data_paths: null
@@ -65,6 +57,7 @@ data:
   prefetch_factor: 1
   video_backend: torchcodec
   robottt:
+    sampling_mode: sequence_windows
     action_horizon: 16
     stride: 16
     max_anchors: 32
@@ -72,8 +65,8 @@ data:
 actor:
   group_name: ActorGroup
   training_backend: fsdp
-  micro_batch_size: 1
-  global_batch_size: 8
+  micro_batch_size: 2
+  global_batch_size: 32
   seed: 42
   cpu_threads: 4
   enable_offload: false
@@ -97,7 +90,8 @@ actor:
     denoising_steps: 4
     binary_action_threshold: 0.0
     tbptt_segment_length: 4
-    gradient_checkpointing: true
+    gradient_checkpointing: false
+    batch_sequence_forward: true
     rl_head_config:
       use_ttt: true
       disable_dropout: true
@@ -114,26 +108,27 @@ actor:
         rope_theta: 10000.0
         position_mode: flattened
         compile_inner: true
+        compile_full: true
     training_memory_source: supervised_noisy
     padding_aware_ttt: true
     memory_action_horizon: 16
     mask_padded_action_dims: true
   optim:
-    lr: 2.0e-05
+    lr: 5.0e-05
     adam_beta1: 0.9
     adam_beta2: 0.95
     adam_eps: 1.0e-08
     weight_decay: 1.0e-05
     clip_grad: 1.0
-    lr_scheduler: cosine
-    lr_warmup_steps: 200
-    total_training_steps: 50000
-    min_lr: 5.0e-06
-    min_lr_rate: 0.25
+    lr_scheduler: ref_warmup_cosine
+    lr_warmup_steps: 100
+    total_training_steps: 20000
+    min_lr: 1.0e-05
+    min_lr_rate: 0.2
     num_cycles: 0.5
   fsdp_config:
     strategy: fsdp
-    sharding_strategy: full_shard
+    sharding_strategy: shard_grad_op
     gradient_checkpointing: false
     cpu_offload: false
     offload_pin_memory: false

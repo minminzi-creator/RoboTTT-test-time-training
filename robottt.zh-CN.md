@@ -1,3 +1,43 @@
+# RoboTTT：当前 noclip 实验
+
+本节记录截至 2026-12-07 已验证的 Sequence32 noclip 版本。后面的旧实现说明作为历史参考保留，其中较早的采样、优化器和续训命令不代表当前配方。
+
+## 当前代码与配置
+
+- 训练入口配置：[noclip YAML](examples/sft/config/robocasa365BowlandCup_ttt_sequence_action_noclip.yaml)。[保留裁剪的对应配置](examples/sft/config/robocasa365BowlandCup_ttt_sequence.yaml)采用同一版 Sequence32 训练设置，但不设置动作单独覆盖项。
+- [SequenceWindowDataset](rlinf/data/datasets/gr00t_n1d7/sequence_window_dataset.py)：32 个 anchor、stride16、H16 监督，完整窗口跨度512帧。[WindowSampler](rlinf/data/datasets/gr00t_n1d7/window_sampling.py)对合法起点索引池全局打乱并分配到各rank。按episode缓存Parquet，仅解码anchor图像；StatefulDataLoader恢复已消费数据流及预取状态。
+- [ActionClippingProcessor](rlinf/data/datasets/gr00t_n1d7/action_processing.py)：实现 `data.robottt.action_clip_outliers: false`。保留归一化统计量，取消动作归一化及反归一化裁剪；状态处理、动作二值化和模拟器控制限制保持原样。缺少该字段时保留旧处理器行为。
+- [序列训练worker](rlinf/workers/sft/fsdp_gr00t_sequence_sft_worker.py)保存processor、数据进度、优化器/调度器状态及源码标识。[原生评测](evaluations/gr00t_native_policy.py)恢复同一bundle，并拒绝源码或模型配置不匹配。
+- TTT沿用3.0算法：H16记忆、33有效token、位置步长57、TBPTT4，无额外输入Pre-Norm。训练使用supervised-noisy动作，评测写入最终预测动作。
+
+## 实际训练与评测记录
+
+双节点16张A800，micro=2、global=32。主模型BF16计算，TTT参数及梯度归约FP32。学习率5e-5，ref_warmup_cosine，warmup100，总计划20,000步，最低学习率比例0.2；每2,000步保存。实际在14,017步停止，最新完整checkpoint为14,000步。
+
+14k checkpoint评测32条BowlAndCup：场景seed为7、9、11、13，每场景8次，policy_seed = scene_seed + 1,000,000 × trial_id。TTT正常carry，H16执行，4步去噪，每条最多2,400环境步。
+
+| 场景seed | 成功 |
+| --- | --- |
+| 7 | 5/8 |
+| 9 | 0/8 |
+| 11 | 8/8 |
+| 13 | 7/8 |
+| 合计 | 20/32（62.5%） |
+
+这是四个场景的重复试验。本次实验没有配对控制组，不能独立归因于noclip或TTT带来的提升。
+
+## 复现边界
+
+配置中的路径属于原服务器环境；新训练须显式设置模型、backbone、Isaac-GR00T依赖、数据集与输出路径。依赖固定commit为23ace64f17aa5015259b8609d371eb61a357c776。本次更新不包含模型权重、数据集、checkpoint、视频或训练日志。
+
+新训练使用examples/sft/train_vla_sft.py及noclip YAML。续训时runner.resume_dir指向完整global_step_N目录，并指定新的输出目录；保留actor/processor_bundle.json、sequence_metadata.json、数据/RNG/进度文件、DCP分片与完成标记。
+
+通用evaluations/run_gr00t_native_trials.py命令行仍默认每场景10次（8+2）。本次32条评测通过构造该计划，仅保留trial_ids为0..7的批次，并在执行前设trials_per_scene=8、formal_episodes=32实现。未新增五条评测功能。
+
+旧checkpoint恢复要求训练源码和模型路径严格匹配。更换路径或代码需单独验证兼容性，不能跳过检查。replay中的底盘初始化及墙碰撞诊断不属于正式策略评测逻辑。
+
+## 历史实现参考
+
 # RoboTTT — 实现与代码导读
 
 [English version](robottt.en.md)

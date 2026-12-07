@@ -23,6 +23,7 @@ REQUIRED_CHECKS = (
     "carry",
     "causal_effect",
     "reset",
+    "long_memory",
 )
 
 
@@ -85,6 +86,9 @@ def validate_report(report_path, checkpoint, model_cfg_dict, repo) -> dict:
             for key in REQUIRED_CHECKS
         ):
             raise ValueError("Memory report lacks required passing checks")
+        validate_long_memory_evidence(
+            report["checks"]["long_memory"], model_cfg_dict["num_action_chunks"]
+        )
         if report.get("identity") != report_identity(checkpoint, model_cfg_dict, repo):
             raise ValueError(
                 "Memory report identity differs from checkpoint/config/source"
@@ -92,6 +96,30 @@ def validate_report(report_path, checkpoint, model_cfg_dict, repo) -> dict:
         return report
     except (OSError, TypeError, KeyError, json.JSONDecodeError) as error:
         raise ValueError(f"Invalid memory acceptance report: {error}") from error
+
+
+def validate_long_memory_evidence(evidence, chunks):
+    """Reject incomplete or nonfinite long-memory evidence when consuming a report."""
+    import math
+
+    anchors, trace = evidence.get("anchors"), evidence.get("trace")
+    if type(anchors) is not int or anchors < 2400 // chunks:
+        raise ValueError("Memory report does not cover the full evaluation horizon")
+    if not isinstance(trace, list) or len(trace) != anchors:
+        raise ValueError("Memory report must include every long-memory trace row")
+    for position, row in enumerate(trace, 1):
+        if (
+            not isinstance(row, dict)
+            or type(row.get("position")) is not int
+            or row["position"] != position
+        ):
+            raise ValueError(
+                "Long-memory trace has missing or nonconsecutive positions"
+            )
+        for key in ("rms", "max_abs", "update_rms", "action_rms"):
+            value = row.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"Invalid long-memory diagnostic: {key}")
 
 
 def _difference(a, b):
@@ -180,7 +208,7 @@ def run_checks(policy, env_obs, scene, device, checks):
             and identity["denoising_steps"] == 4
             and identity["inference_active_tokens"] == 33
             and identity["inference_memory_action_horizon"] == 16
-            and policy.chunks == 8
+            and policy.chunks in (8, 16)
         ),
         "policy": identity,
     }
@@ -308,9 +336,11 @@ def run_checks(policy, env_obs, scene, device, checks):
         decoded = policy.processor.decode_action(
             result["actions"].float().cpu().numpy(), policy.embodiment, state=state
         )
-        value = torch.from_numpy(convert_action(decoded, 8, policy.threshold))
-        if value.shape != (1, 8, 12):
-            raise ValueError("Expected decoded [1,8,12] actions")
+        value = torch.from_numpy(
+            convert_action(decoded, policy.chunks, policy.threshold)
+        )
+        if value.shape != (1, policy.chunks, 12):
+            raise ValueError("Expected decoded actions matching the execution horizon")
         return value
 
     with torch.no_grad():
@@ -345,12 +375,12 @@ def run_checks(policy, env_obs, scene, device, checks):
         for name, x, repeat, ablated in (
             ("velocity_h16x12", va, vb, vc),
             (
-                "model_actions_h8x12",
-                a["actions"][:, :8, :12],
-                b["actions"][:, :8, :12],
-                c["actions"][:, :8, :12],
+                "model_actions_executed",
+                a["actions"][:, : policy.chunks, :12],
+                b["actions"][:, : policy.chunks, :12],
+                c["actions"][:, : policy.chunks, :12],
             ),
-            ("decoded_actions_h8x12", decode(a), decode(b), decode(c)),
+            ("decoded_actions_executed", decode(a), decode(b), decode(c)),
         ):
             floor, effect = _difference(x, repeat), _difference(x, ablated)
             comparisons[name] = {
@@ -360,8 +390,8 @@ def run_checks(policy, env_obs, scene, device, checks):
                 "beyond_repeatability": effect["max_abs"] > _tolerance(floor),
             }
         checks["causal_effect"] = {
-            "passed": comparisons["model_actions_h8x12"]["beyond_repeatability"]
-            and comparisons["decoded_actions_h8x12"]["beyond_repeatability"],
+            "passed": comparisons["model_actions_executed"]["beyond_repeatability"]
+            and comparisons["decoded_actions_executed"]["beyond_repeatability"],
             "position_equal": carried.position.tolist() == neutral.position.tolist(),
             "position": carried.position.tolist(),
             "comparisons": comparisons,
@@ -393,7 +423,57 @@ def run_checks(policy, env_obs, scene, device, checks):
             "action_tolerance": _tolerance(action_floor),
             "memory_tolerance": _tolerance(memory_floor),
         }
+    rollout.reset()
+    with torch.no_grad():
+        checks["long_memory"] = run_long_memory_check(
+            lambda: carry(
+                noises[
+                    int(rollout._memory.position.item()) % len(noises)
+                    if rollout._memory is not None
+                    else 0
+                ]
+            )[0],
+            initial,
+            anchors=2400 // policy.chunks,
+        )
     checks["forward_protocol"] = {"passed": True, "predictions": protocol}
+
+
+def run_long_memory_check(predict, initial_memory, *, anchors):
+    """Check finite carry beyond training length; report drift without hiding it."""
+    import torch
+
+    from evaluations.gr00t_native_policy import memory_diagnostics
+
+    if type(anchors) is not int or anchors <= 32:
+        raise ValueError("Long-memory acceptance requires more than 32 anchors")
+    _check_memory(initial_memory, 0)
+    baseline = memory_diagnostics(initial_memory)
+    previous, trace = initial_memory, []
+    for position in range(1, anchors + 1):
+        result = predict()
+        current = result["memory"]
+        _check_memory(current, position)
+        actions = result["actions"]
+        if actions.requires_grad or not torch.isfinite(actions).all():
+            raise ValueError("Long-memory actions must be detached and finite")
+        row = memory_diagnostics(current, previous)
+        row["action_rms"] = float(actions.detach().double().square().mean().sqrt())
+        trace.append(row)
+        previous = current
+    return {
+        "passed": True,
+        "criterion": "finite_actions_and_memory_exact_position",
+        "input_protocol": "fixed_observation_cycled_fixed_noise",
+        "anchors": anchors,
+        "training_anchor_limit": 32,
+        "initial_rms": baseline["rms"],
+        "peak_rms_ratio_to_initial": max(row["rms"] for row in trace)
+        / max(baseline["rms"], 1e-30),
+        "peak_max_abs": max(row["max_abs"] for row in trace),
+        "peak_update_rms": max(row["update_rms"] for row in trace),
+        "trace": trace,
+    }
 
 
 def main():
@@ -401,6 +481,7 @@ def main():
     for name in ("checkpoint", "config", "reference", "output"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--reference-width", type=int, choices=(4, 8), default=8)
     parser.add_argument("--scene-seed", type=int, default=7, choices=range(7, 15))
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
@@ -426,7 +507,7 @@ def main():
             raise ValueError("Specify an explicit CUDA device, for example cuda:0")
         torch.cuda.set_device(device)
         reference, rank = reference_for_scene(
-            Path(args.reference) / "preflight/trial_0", args.scene_seed, 4
+            Path(args.reference) / "preflight", args.scene_seed, args.reference_width
         )
         reset_path, audit_path = (
             reference / f"reset_rank{rank}.npz",

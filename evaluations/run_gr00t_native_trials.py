@@ -17,13 +17,17 @@ from pathlib import Path
 
 
 def build_plan(args) -> dict:
-    """Construct three eight-environment batches for each verification phase."""
+    """Construct four scenes with ten trials each, in batches of eight and two."""
     repo = Path(__file__).resolve().parents[1]
     output = Path(args.output).resolve()
     checkpoint = str(Path(args.checkpoint).resolve())
     memory_check = getattr(args, "memory_check", None)
     preflight_only = getattr(args, "preflight_only", False)
-    if getattr(args, "execute", False) and not memory_check:
+    formal_only = getattr(args, "formal_only", False)
+    if preflight_only and formal_only:
+        raise ValueError("Choose preflight-only or formal-only")
+
+    if getattr(args, "execute", False) and not memory_check and not formal_only:
         raise ValueError("Execution requires --memory-check from the checkpoint audit")
     for override in args.override:
         key = override.split("=", 1)[0].lstrip("+")
@@ -53,6 +57,7 @@ def build_plan(args) -> dict:
         "NUMBA_DISABLE_JIT": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "RAY_ADDRESS": "local",
+        "RLINF_NODE_RANK": "0",
         "RAY_USAGE_STATS_ENABLED": "0",
         "RLINF_CODE_WORKING_DIR": "0",
         "RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES": "4294967296",
@@ -66,17 +71,25 @@ def build_plan(args) -> dict:
     }
     if args.renderer_library_path:
         environment["LD_LIBRARY_PATH"] = args.renderer_library_path
+    chunks = args.execution_horizon
+    if type(chunks) is not int or chunks not in (8, 16):
+        raise ValueError("Execution horizon must be 8 or 16")
     batches = []
-    for phase in ("preflight",) if preflight_only else ("preflight", "formal"):
-        for trial in range(3):
-            for seed in (7,):
-                path = output / phase / f"trial_{trial}" / "seeds_7_14"
+    phases = (
+        ("formal",)
+        if formal_only
+        else (("preflight",) if preflight_only else ("preflight", "formal"))
+    )
+    for phase in phases:
+        for seed in (7, 9, 11, 13):
+            for ids in (list(range(8)), [8, 9]):
+                count = len(ids)
+                path = output / phase / f"scene_{seed}" / f"trials_{ids[0]}_{ids[-1]}"
+                reference_phase = "formal" if formal_only else "preflight"
                 reference = (
-                    (Path(args.reference) if args.reference else output)
-                    / "preflight"
-                    / "trial_0"
-                )
-                horizon = 8 if phase == "preflight" else 2400
+                    Path(args.reference) if args.reference else output
+                ) / reference_phase
+                horizon = chunks if phase == "preflight" else 2400
                 command = [
                     args.python,
                     str(repo / "evaluations/eval_embodied_agent.py"),
@@ -88,35 +101,51 @@ def build_plan(args) -> dict:
                     f"runner.ckpt_path={checkpoint}",
                     f"runner.logger.log_path={path}",
                     f"env.eval.seed={seed}",
-                    f"rollout.trial_id={trial}",
+                    "env.eval.seed_strategy=same",
+                    f"env.eval.total_num_envs={count}",
+                    f"cluster.component_placement.env=0-{count - 1}",
+                    f"cluster.component_placement.rollout=0-{count - 1}",
+                    "rollout.scene_seeds=[" + ",".join([str(seed)] * count) + "]",
+                    "rollout.trial_ids=[" + ",".join(map(str, ids)) + "]",
                     f"rollout.memory_mode={args.memory_mode}",
+                    f"rollout.model.num_action_chunks={chunks}",
                     f"rollout.model.dependency_path={args.dependency}",
                     f"rollout.preflight={str(phase == 'preflight').lower()}",
                     f"env.eval.max_episode_steps={horizon}",
                     f"env.eval.max_steps_per_rollout_epoch={horizon}",
                 ]
-                if args.reference or phase != "preflight" or trial != 0:
-                    command.append(f"rollout.reference_dir={reference}")
-                    command.append(
-                        f"rollout.reference_batch_size={args.reference_width if args.reference else 8}"
-                    )
+                if (
+                    args.reference
+                    or ids[0] > 0
+                    or (phase == "formal" and not formal_only)
+                ):
+                    command += [
+                        f"rollout.reference_dir={reference}",
+                        f"rollout.reference_batch_size={args.reference_width if args.reference else 8}",
+                    ]
                 batches.append(
                     {
                         "phase": phase,
-                        "trial": trial,
                         "seed": seed,
-                        "scene_seeds": list(range(7, 15)),
+                        "scene_seeds": [seed] * count,
+                        "trial_ids": ids,
                         "output": str(path),
                         "command": command,
                     }
                 )
+
     return {
         "checkpoint": checkpoint,
         "output": str(output),
         "memory_mode": args.memory_mode,
+        "execution_horizon": chunks,
+        "scene_seeds": [7, 9, 11, 13],
+        "trials_per_scene": 10,
         "memory_check": str(Path(memory_check).resolve()) if memory_check else None,
         "preflight_only": preflight_only,
-        "formal_episodes": 0 if preflight_only else 24,
+        "formal_only": formal_only,
+        "memory_acceptance": "provided" if memory_check else "skipped_by_user_request",
+        "formal_episodes": 0 if preflight_only else 40,
         "environment": environment,
         "batches": batches,
     }
@@ -132,36 +161,57 @@ def _write(path, value):
 
 
 def check_batch(batch, plan) -> list[dict]:
-    """Reject incomplete, unpaired, wrong-checkpoint or wrong-mode trial output."""
+    """Validate eight paired scenes, distinct policy RNGs, and executed H16/H8."""
+    import math
+
+    import numpy as np
+
+    from evaluations.gr00t_native_policy import (
+        compare_paired_observations,
+        observation_hash,
+    )
+
     output = Path(batch["output"])
-    records = []
+    records, reference = [], None
+    chunks = plan["execution_horizon"]
     for rank, scene in enumerate(batch["scene_seeds"]):
         audit = json.loads(_read(output / f"trial_audit_rank{rank}.json"))
         model = json.loads(_read(output / f"model_rank{rank}.json"))
         episode = json.loads(_read(output / f"episode_rank{rank}.json"))
-        trial = batch["trial"]
+        trial = batch["trial_ids"][rank]
         expected_seed = scene + 1000000 * trial
-        if (audit["scene_seed"], audit["trial_id"], audit["policy_seed"]) != (
-            scene,
-            trial,
-            expected_seed,
-        ):
-            raise ValueError("Trial identity disagrees with the planned scene and RNG")
+        for identity in (audit, episode):
+            if (
+                identity["scene_seed"],
+                identity["trial_id"],
+                identity["policy_seed"],
+            ) != (scene, trial, expected_seed):
+                raise ValueError(
+                    "Trial identity disagrees with the planned scene and RNG"
+                )
         if (
-            audit["first_action_shape"] != [1, 8, 12]
+            audit["first_action_shape"] != [1, chunks, 12]
             or not audit["first_action_finite"]
         ):
             raise ValueError("Invalid first action chunk")
         if not audit["pairing"]["physical_identity_equal"]:
             raise ValueError("Scene pairing failed")
+        with np.load(output / f"reset_rank{rank}.npz", allow_pickle=False) as saved:
+            observation = {key: saved[key].copy() for key in saved.files}
+        if observation_hash(observation) != audit["initial_observation_sha256"]:
+            raise ValueError("Reset observation disagrees with audit")
+        if reference is None:
+            reference = observation
+        compare_paired_observations(observation, reference)
         if (
             model["checkpoint"] != plan["checkpoint"]
             or not model["strict_load"]
             or not model["finite_weights"]
             or model["memory_mode"] != plan["memory_mode"]
+            or model["execution_horizon"] != chunks
         ):
             raise ValueError(
-                "Checkpoint identity or memory mode disagrees with the plan"
+                "Checkpoint identity or execution protocol disagrees with the plan"
             )
         expected_dtypes = (
             ["torch.bfloat16", "torch.float32"]
@@ -174,18 +224,40 @@ def check_batch(batch, plan) -> list[dict]:
             raise ValueError(
                 "Native/TTT inference precision disagrees with the protocol"
             )
-        if (episode["scene_seed"], episode["trial_id"], episode["policy_seed"]) != (
-            scene,
-            trial,
-            expected_seed,
-        ):
-            raise ValueError("Episode identity disagrees with the plan")
         preflight = batch["phase"] == "preflight"
         if episode["preflight"] != preflight or not 1 <= episode["episode_len"] <= (
-            8 if preflight else 2400
+            chunks if preflight else 2400
         ):
             raise ValueError("Episode phase or horizon disagrees with the plan")
+        if model["use_ttt"]:
+            trace = [
+                json.loads(line)
+                for line in _read(
+                    output / f"memory_trace_rank{rank}.jsonl"
+                ).splitlines()
+            ]
+            if len(trace) != math.ceil(episode["episode_len"] / chunks):
+                raise ValueError(
+                    "Memory trace must record exactly one write per action chunk"
+                )
+            for index, row in enumerate(trace, 1):
+                expected_position = index if plan["memory_mode"] == "carry" else 1
+                if row["position"] != expected_position or (
+                    row["scene_seed"],
+                    row["trial_id"],
+                ) != (scene, trial):
+                    raise ValueError("Memory trace position or trial identity mismatch")
+                for field in ("rms", "max_abs", "update_rms"):
+                    if row[field] is None and field == "update_rms" and index == 1:
+                        continue
+                    if not math.isfinite(row[field]) or row[field] < 0:
+                        raise ValueError("Nonfinite or negative memory diagnostic")
         records.append({"audit": audit, "model": model, "episode": episode})
+    for field in ("cpu_rng_sha256", "device_rng_sha256"):
+        if len({row["audit"][field] for row in records}) != len(records):
+            raise ValueError("Trials must use independent policy seeds")
+    if len({row["model"]["processor_sha256"] for row in records}) != 1:
+        raise ValueError("Processor changed between trials")
     return records
 
 
@@ -257,9 +329,11 @@ def execute(plan) -> None:
                 model_cfg, OmegaConf.from_dotlist([option[len("rollout.model.") :]])
             )
     model_cfg = OmegaConf.to_container(model_cfg, resolve=True)
-    if not plan.get("memory_check"):
-        raise ValueError("Execution requires --memory-check")
-    validate_report(plan["memory_check"], plan["checkpoint"], model_cfg, repo)
+    expected_episodes = len(plan["scene_seeds"]) * plan["trials_per_scene"]
+    if not plan.get("memory_check") and not plan["formal_only"]:
+        raise ValueError("Execution requires --memory-check or explicit --formal-only")
+    if plan.get("memory_check"):
+        validate_report(plan["memory_check"], plan["checkpoint"], model_cfg, repo)
     validate_output_destination(plan["checkpoint"], plan["output"])
     check_checkpoint(plan["checkpoint"])
     require_idle_gpus(plan, timeout=0)
@@ -281,7 +355,16 @@ def execute(plan) -> None:
     preflight = {}
     if resume:
         previous = json.loads(saved_plan.read_text())
-        fields = ("checkpoint", "output", "memory_mode", "memory_check", "environment")
+        fields = (
+            "checkpoint",
+            "output",
+            "memory_mode",
+            "memory_check",
+            "environment",
+            "execution_horizon",
+            "scene_seeds",
+            "trials_per_scene",
+        )
         if any(previous.get(key) != plan.get(key) for key in fields):
             raise ValueError("Existing preflight plan does not match this execution")
         if previous.get("source_sha256") != sources:
@@ -298,8 +381,8 @@ def execute(plan) -> None:
             for row in check_batch(batch, plan):
                 key = (row["episode"]["scene_seed"], row["episode"]["trial_id"])
                 preflight[key] = row
-        if len(preflight) != 24:
-            raise ValueError("Expected 24 validated preflight episodes")
+        if len(preflight) != expected_episodes:
+            raise ValueError("Incomplete validated preflight episodes")
         _write(root / "formal_plan.json", {**plan, "source_sha256": sources})
     else:
         # Audit evidence may already be present; trial outputs must be new.
@@ -326,7 +409,8 @@ def execute(plan) -> None:
     for batch in plan["batches"]:
         if resume and batch["phase"] == "preflight":
             continue
-        validate_report(plan["memory_check"], plan["checkpoint"], model_cfg, repo)
+        if plan.get("memory_check"):
+            validate_report(plan["memory_check"], plan["checkpoint"], model_cfg, repo)
         require_idle_gpus(plan)
         for name, expected in sources.items():
             if hashlib.sha256((repo / name).read_bytes()).hexdigest() != expected:
@@ -353,37 +437,52 @@ def execute(plan) -> None:
             if batch["phase"] == "preflight":
                 preflight[key] = row
             else:
-                for field in ("cpu_rng_sha256", "device_rng_sha256"):
+                for field in (
+                    ()
+                    if plan["formal_only"]
+                    else ("cpu_rng_sha256", "device_rng_sha256")
+                ):
                     if row["audit"][field] != preflight[key]["audit"][field]:
                         raise ValueError(
                             "Formal trial RNG disagrees with its preflight"
                         )
                 episodes.append(row["episode"])
-        if len(preflight) == 24 and batch["phase"] == "preflight":
-            for scene in range(7, 15):
-                rows = [preflight[(scene, trial)] for trial in range(3)]
+        if len(preflight) == expected_episodes and batch["phase"] == "preflight":
+            for scene in plan["scene_seeds"]:
+                rows = [
+                    preflight[(scene, trial)]
+                    for trial in range(plan["trials_per_scene"])
+                ]
                 for field in ("cpu_rng_sha256", "device_rng_sha256"):
-                    if len({row["audit"][field] for row in rows}) != 3:
-                        raise ValueError(
-                            "Trials must use three independent policy seeds"
-                        )
+                    if (
+                        len({row["audit"][field] for row in rows})
+                        != plan["trials_per_scene"]
+                    ):
+                        raise ValueError("Trials must use independent policy seeds")
                 if len({row["model"]["processor_sha256"] for row in rows}) != 1:
                     raise ValueError("Processor changed between trials")
-            _write(root / "preflight_passed.json", {"passed": True, "episodes": 24})
+            _write(
+                root / "preflight_passed.json",
+                {"passed": True, "episodes": expected_episodes},
+            )
     if plan["preflight_only"]:
-        if len(preflight) != 24 or episodes:
+        if len(preflight) != expected_episodes or episodes:
             raise ValueError("Incomplete preflight-only execution")
         return
-    if len(episodes) != 24:
-        raise ValueError("Expected 24 completed formal episodes")
+    if len(episodes) != expected_episodes:
+        raise ValueError("Incomplete formal episodes")
     _write(
         root / "results.json",
         {
             "complete": True,
+            "formal_only": plan["formal_only"],
+            "execution_horizon": plan["execution_horizon"],
+            "scene_seeds": plan["scene_seeds"],
+            "trials_per_scene": plan["trials_per_scene"],
             "episodes": episodes,
-            "total": 24,
+            "total": expected_episodes,
             "successes": sum(row["success"] for row in episodes),
-            "success_rate": sum(row["success"] for row in episodes) / 24,
+            "success_rate": sum(row["success"] for row in episodes) / expected_episodes,
         },
     )
 
@@ -392,6 +491,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("checkpoint", "output", "dependency", "robocasa", "robosuite"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument(
+        "--formal-only",
+        action="store_true",
+        help="Run formal episodes directly; skip preflight and optional memory acceptance",
+    )
+    parser.add_argument("--execution-horizon", type=int, choices=(8, 16), default=16)
     parser.add_argument("--memory-mode", choices=("carry", "reset"), default="carry")
     parser.add_argument(
         "--memory-check", help="Successful current checkpoint memory audit JSON"

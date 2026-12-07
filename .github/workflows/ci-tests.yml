@@ -183,6 +183,10 @@ jobs:
               # sampler), so env changes have to trigger this job.
               - 'rlinf/envs/**'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
+              - 'rlinf/data/datasets/gr00t_n1d7/action_processing.py'
+              - 'rlinf/data/datasets/gr00t_n1d7/sequence_dataset.py'
+              - 'rlinf/workers/sft/fsdp_gr00t_sequence_sft_worker.py'
+              - 'examples/sft/config/robocasa365BowlandCup_ttt_sequence_action_noclip.yaml'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'

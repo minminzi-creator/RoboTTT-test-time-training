@@ -29,7 +29,6 @@ ACTION_KEYS = [
 ]
 LANGUAGE_KEY = "annotation.human.task_description"
 
-
 # dataset modality：视频、状态、动作、语言
 # delta_indices：时间步长索引 0表示当前时间步长
 # modality_keys：视频、状态、动作、语言的键
@@ -40,7 +39,6 @@ def modality_dict(horizon: int = 40) -> dict:
         "action": {"delta_indices": list(range(horizon)), "modality_keys": ACTION_KEYS},
         "language": {"delta_indices": [0], "modality_keys": [LANGUAGE_KEY]},
     }
-
 
 # random seed
 def sample_seed(seed: int, epoch: int, episode: int, purpose: int = 0) -> int:
@@ -200,7 +198,21 @@ def build_processor(config: dict, bundle_path: str | None = None):
     ).parameters.items():
         if name != "self" and parameter.default is not inspect.Parameter.empty:
             kwargs.setdefault(name, parameter.default)
-    processor = Gr00tN1d7Processor(**kwargs)
+    from .action_processing import (
+        ACTION_CLIP_KEY,
+        build_action_processor,
+        configure_action_clipping,
+    )
+
+    kwargs = configure_action_clipping(
+        kwargs, config.get("data", {}), restoring=bool(bundle_path)
+    )
+    processor_kwargs = {
+        key: value for key, value in kwargs.items() if key != ACTION_CLIP_KEY
+    }
+    processor = Gr00tN1d7Processor(**processor_kwargs)
+    if ACTION_CLIP_KEY in kwargs:
+        processor.state_action_processor = build_action_processor(kwargs)
     return processor, loader, kwargs
 
 
@@ -267,8 +279,9 @@ class EpisodeDataset(Dataset):
         with deterministic_augmentation(
             description["augmentation_seed"], self.processor
         ):
-            episode = self.loader[index[1]]
-            if len(episode) != self.loader.episode_lengths[index[1]]:
+            row = description["row"]
+            episode = self.loader[row]
+            if len(episode) != self.loader.episode_lengths[row]:
                 raise ValueError("Metadata and decoded episode length differ")
             steps = []
             for anchor in description["anchors"]:
@@ -451,6 +464,10 @@ def build_gr00t_sequence_dataloader(cfg, world_size: int, rank: int):
         from .window_dataset import build_gr00t_window_dataloader
 
         return build_gr00t_window_dataloader(cfg, world_size, rank)
+    if mode == "sequence_windows":
+        from .sequence_window_dataset import build_gr00t_sequence_window_dataloader
+
+        return build_gr00t_sequence_window_dataloader(cfg, world_size, rank)
     if mode != "episode_sequence":
         raise ValueError(f"Unknown sampling_mode: {mode}")
 

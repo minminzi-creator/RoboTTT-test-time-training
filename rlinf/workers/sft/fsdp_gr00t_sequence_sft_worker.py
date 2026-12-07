@@ -446,6 +446,9 @@ class FSDPGr00tSequenceSftWorker(FSDPVlaSftWorker):
                 "Packed sequence SFT requires max_steps > 0 and max_epochs <= 0"
             )
         samples = self.cfg.data.expected_episodes
+        if self.cfg.data.robottt.get("sampling_mode") == "sequence_windows":
+            samples = self.data_config["data"]["sample_count"]
+            return (samples + self.global_batch_size - 1) // self.global_batch_size
         if self.cfg.data.robottt.get("sampling_mode") == "independent_h40":
             samples = self.data_config["data"]["sample_count"]
         return max(1, samples // self.global_batch_size)
@@ -553,6 +556,11 @@ class FSDPGr00tSequenceSftWorker(FSDPVlaSftWorker):
                 "rlinf/hybrid_engines/fsdp/mixed_precision.py",
                 "rlinf/utils/fsdp_config.py",
             ]
+        if self.cfg.data.robottt.get("sampling_mode") == "sequence_windows":
+            names.append("rlinf/data/datasets/gr00t_n1d7/sequence_window_dataset.py")
+        action_policy = "action_clip_outliers" in self.data_config["processor"]
+        if action_policy:
+            names.append("rlinf/data/datasets/gr00t_n1d7/action_processing.py")
         dependency_names = [
             "gr00t/model/gr00t_n1d7/gr00t_n1d7.py",
             "gr00t/model/gr00t_n1d7/processing_gr00t_n1d7.py",
@@ -560,6 +568,11 @@ class FSDPGr00tSequenceSftWorker(FSDPVlaSftWorker):
             "gr00t/model/modules/qwen3_backbone.py",
             "gr00t/data/dataset/lerobot_episode_loader.py",
         ]
+        if action_policy:
+            dependency_names += [
+                "gr00t/data/state_action/state_action_processor.py",
+                "gr00t/data/utils.py",
+            ]
         assets = {}
         for label, folder in (
             ("base", self.cfg.actor.model.model_path),
@@ -642,7 +655,7 @@ class FSDPGr00tSequenceSftWorker(FSDPVlaSftWorker):
             )
         if segment_length <= 0 or length % segment_length:
             raise ValueError("Sequence length must divide into complete segments")
-        total_loss = 0.0
+        losses = []
         use_ttt = getattr(
             getattr(self.cfg.actor.model, "rl_head_config", None), "use_ttt", False
         )
@@ -679,13 +692,15 @@ class FSDPGr00tSequenceSftWorker(FSDPVlaSftWorker):
                 if output.get("memory") is None:
                     raise RuntimeError("TTT forward must return its candidate memory")
                 memory = output["memory"].detach()
-                updates.append(float(output["ttt_update_rms"].detach()))
-            total_loss += loss.detach().item()
+                updates.append(output["ttt_update_rms"].detach())
+            losses.append(loss.detach())
         return {
-            "loss": total_loss,
+            "loss": float(torch.stack(losses).double().sum()),
             "valid_anchors": batch["anchor_valid"].sum().item(),
             "sequence_samples": b,
-            "ttt_update_rms": sum(updates) / len(updates) if updates else 0.0,
+            "ttt_update_rms": float(torch.stack(updates).double().mean())
+            if updates
+            else 0.0,
         }
 
     def run_training(self) -> dict:
@@ -707,6 +722,21 @@ class FSDPGr00tSequenceSftWorker(FSDPVlaSftWorker):
                 collector.active = True
 
             metrics = self._run_training_step()
+            if self.cfg.actor.get("record_memory_peak", False):
+                if self.global_step == 0:
+                    self.torch_platform.reset_peak_memory_stats()
+                peak_path = Path(self.cfg.runner.logger.log_path) / (
+                    f"memory_peak_rank{self._rank}.json"
+                )
+                peak_path.write_text(
+                    json.dumps(
+                        {
+                            "step": self.global_step + 1,
+                            "allocated_bytes": self.torch_platform.max_memory_allocated(),
+                            "reserved_bytes": self.torch_platform.max_memory_reserved(),
+                        }
+                    )
+                )
 
             if capture and self.global_step + 1 == collector.end:
                 logging.info("profiler stop")
