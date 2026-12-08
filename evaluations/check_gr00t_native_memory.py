@@ -55,6 +55,12 @@ def report_identity(checkpoint, model_cfg_dict, repo) -> dict:
         raise ValueError("Missing pinned GR00T dependency source")
     dependency_names += list(metadata["source"].get("gr00t_sha256", {}))
     stat = weights.stat()
+    names = [*metadata["source"]["source_sha256"], *EVAL_SOURCES]
+    manifest_name = "rlinf/models/embodiment/gr00t/gr00t_n1d7/refactor_manifest.json"
+    manifest_path = repo / manifest_name
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text())
+        names += [manifest_name, *manifest["guard_sha256"]]
     return {
         "checkpoint": str(weights),
         "repo": str(repo),
@@ -68,9 +74,7 @@ def report_identity(checkpoint, model_cfg_dict, repo) -> dict:
             )
         },
         "model_config": json.loads(json.dumps(model_cfg_dict, allow_nan=False)),
-        "source_sha256": _source_hashes(
-            repo, [*metadata["source"]["source_sha256"], *EVAL_SOURCES]
-        ),
+        "source_sha256": _source_hashes(repo, names),
         "dependency_sha256": _source_hashes(dependency, dependency_names),
     }
 

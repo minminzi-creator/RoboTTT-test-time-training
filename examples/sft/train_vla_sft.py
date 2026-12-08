@@ -57,11 +57,11 @@ def main(cfg) -> None:
         if cfg.actor.model.model_type == "gr00t_n1d7" and cfg.actor.model.get(
             "sequence_training", False
         ):
-            from rlinf.workers.sft.fsdp_gr00t_sequence_sft_worker import (
-                FSDPGr00tSequenceSftWorker,
+            from rlinf.workers.sft.fsdp_robottt_sft_worker import (
+                FSDPRoboTTTSftWorker,
             )
 
-            worker_cls = FSDPGr00tSequenceSftWorker
+            worker_cls = FSDPRoboTTTSftWorker
         actor_group = worker_cls.create_group(cfg).launch(
             cluster, name=cfg.actor.group_name, placement_strategy=actor_placement
         )

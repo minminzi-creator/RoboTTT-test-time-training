@@ -413,12 +413,11 @@ def validate_training_identity(metadata, model_cfg, repo: Path) -> None:
     if metadata["format"] != "rlinf_native_gr00t_sequence_v1":
         raise ValueError("Expected native GR00T sequence checkpoint")
     repo = Path(repo).resolve()
-    for name, expected in metadata["source"]["source_sha256"].items():
-        path = (repo / name).resolve()
-        if not path.is_relative_to(repo) or not path.is_file():
-            raise ValueError(f"Invalid training source: {name}")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise ValueError(f"Training source changed since checkpoint: {name}")
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7.checkpoint_compat import (
+        validate_source_identity,
+    )
+
+    validate_source_identity(metadata["source"], repo)
     current = OmegaConf.to_container(model_cfg, resolve=True)
     saved = metadata["resolved_config"]["actor"]["model"]
     for key, default in (
@@ -491,7 +490,7 @@ class NativeActionAdapter:
         chunks=8,
         threshold=0.0,
     ):
-        from rlinf.models.embodiment.gr00t.gr00t_n1d7.rollout import NativeTTTRollout
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7.ttt_rollout import TTTRolloutState
 
         if (
             memory_mode not in {"carry", "reset"}
@@ -502,7 +501,7 @@ class NativeActionAdapter:
         self.model, self.processor, self.embodiment = model, processor, embodiment
         self.chunks, self.threshold = chunks, threshold
         self.rollout = (
-            NativeTTTRollout(model, memory_mode)
+            TTTRolloutState(model, memory_mode)
             if getattr(model, "_native_ttt_enabled", False)
             else None
         )
@@ -570,8 +569,8 @@ class NativeEvalPolicy(NativeActionAdapter):
     def __init__(self, model_cfg, weights_path: str, device, *, memory_mode="carry"):
         from gr00t.data.embodiment_tags import EmbodimentTag
 
-        from rlinf.data.datasets.gr00t_n1d7.sequence_dataset import build_processor
-        from rlinf.models.embodiment.gr00t.gr00t_n1d7.sft import build_model
+        from rlinf.data.datasets.gr00t.sequence import build_processor
+        from rlinf.models.embodiment.gr00t.gr00t_n1d7 import build_sequence_model
 
         self.marker = check_checkpoint(weights_path)
         actor = Path(weights_path).resolve().parent.parent
@@ -588,7 +587,7 @@ class NativeEvalPolicy(NativeActionAdapter):
         )
         self.processor.eval()
         self.embodiment = EmbodimentTag.NEW_EMBODIMENT
-        self.model = build_model(model_cfg, torch.float32)
+        self.model = build_sequence_model(model_cfg, torch.float32)
         weights = torch.load(
             weights_path, map_location="cpu", weights_only=True, mmap=True
         )

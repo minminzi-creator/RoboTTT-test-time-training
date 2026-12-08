@@ -7,7 +7,7 @@ TTT-MLP and the functional recurrent state.
 Public building blocks:
 
 * :class:`FastState` stores the four fast MLP tensors for one TTT layer.
-* :class:`Memory` stores one :class:`FastState` per transformer layer and the
+* :class:`TTTMemory` stores one :class:`FastState` per transformer layer and the
   number of consumed anchors; it also supports detach, reset, and reorder.
 * :class:`TTTConfig` defines the fast-weight dimensions and update options.
 * :func:`dual_update` performs the differentiable inner update for one anchor.
@@ -46,24 +46,24 @@ class FastState(NamedTuple):
         return FastState(*(x.index_select(0, indices.to(x.device)) for x in self))
 
 
-class Memory(NamedTuple):
+class TTTMemory(NamedTuple):
     layers: tuple[FastState, ...]
     position: Tensor  # Number of real anchors consumed per environment.
 
-    def detach(self) -> "Memory":
-        return Memory(tuple(x.detach() for x in self.layers), self.position.detach())
+    def detach(self) -> "TTTMemory":
+        return TTTMemory(tuple(x.detach() for x in self.layers), self.position.detach())
 
-    def reset(self, initial: "Memory", mask: Tensor) -> "Memory":
+    def reset(self, initial: "TTTMemory", mask: Tensor) -> "TTTMemory":
         """Restore selected environments without touching their neighbors."""
         if len(initial.layers) != len(self.layers):
-            raise ValueError("Memory layer counts differ")
-        return Memory(
+            raise ValueError("TTTMemory layer counts differ")
+        return TTTMemory(
             tuple(choose_rows(a, b, mask) for a, b in zip(self.layers, initial.layers)),
             torch.where(mask, initial.position, self.position),
         )
 
-    def reorder(self, indices: Tensor) -> "Memory":
-        return Memory(
+    def reorder(self, indices: Tensor) -> "TTTMemory":
+        return TTTMemory(
             tuple(x.reorder(indices) for x in self.layers),
             self.position.index_select(0, indices.to(self.position.device)),
         )
@@ -383,3 +383,6 @@ class FastWeightTTT(nn.Module):
 compiled_full_ttt_forward = torch.compile(
     FastWeightTTT._forward, fullgraph=True, dynamic=False
 )
+
+
+Memory = TTTMemory

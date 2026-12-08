@@ -208,8 +208,8 @@ def make_worker_class():
     import torch.distributed as dist
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-    from rlinf.workers.sft.fsdp_gr00t_sequence_sft_worker import (
-        FSDPGr00tSequenceSftWorker as Worker,
+    from rlinf.workers.sft.fsdp_robottt_sft_worker import (
+        FSDPRoboTTTSftWorker as Worker,
     )
 
     original_init = Worker.init_worker
@@ -309,7 +309,7 @@ def make_worker_class():
                 "Qwen3VLVisionBlock",
                 "Qwen3VLTextDecoderLayer",
                 "Qwen3VLTextRotaryEmbedding",
-                "NativeTTTBlock",
+                "TTTTransformerBlock",
                 "FastWeightTTT",
             }
             suffixes = (
@@ -413,7 +413,7 @@ def make_worker_class():
     @functools.wraps(original_batch)
     def batch(worker, data, *args, **kwargs):
         if worker._rank == 0 and not worker._acceptance_batch_saved:
-            from rlinf.data.datasets.gr00t_n1d7.sequence_dataset import segment_batch
+            from rlinf.data.datasets.gr00t.sequence import segment_batch
 
             path = Path(worker.cfg.runner.logger.log_path) / "first_anchor.pt"
             with path.open("xb") as stream:
@@ -793,7 +793,7 @@ def assess(output):
     from omegaconf import OmegaConf
 
     from evaluations.gr00t_native_policy import NativeEvalPolicy
-    from rlinf.models.embodiment.gr00t.gr00t_n1d7 import native_ttt as api
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7 import ttt_dit as api
 
     torch.set_num_threads(4)
     report = {
@@ -1047,7 +1047,7 @@ def assess(output):
         result = policy.rollout.predict(data, [0], policy_noise=noise)
         changed_noise = noise.clone()
         changed_noise[..., 12:] = torch.randn_like(changed_noise[..., 12:])
-        changed_result = api.native_ttt_predict(
+        changed_result = api.ttt_predict_actions(
             policy.model, data, policy_noise=changed_noise
         )
         report["evaluation"] = {
